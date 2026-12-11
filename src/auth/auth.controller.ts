@@ -17,6 +17,7 @@ import {
   refreshCookieOptions,
 } from './refresh-cookie';
 import { Public } from './public.decorator';
+import { loginUserDto } from 'src/users/dto/login-user.dto';
 
 @Controller('auth')
 export class AuthController {
@@ -26,12 +27,27 @@ export class AuthController {
   ) {}
 
   @Public()
-  @Post()
+  @Post('/signup')
   async create(
     @Body() createUserDto: CreateUserDto,
     @Res({ passthrough: true }) res: Response,
   ) {
     const user = await this.usersService.create(createUserDto);
+    const { accessToken, refreshToken, refreshTTL } =
+      await this.authService.issueTokens(user);
+
+    res.cookie(REFRESH_COOKIE, refreshToken, refreshCookieOptions(refreshTTL));
+
+    return { user, accessToken };
+  }
+
+  @Public()
+  @Post('/login')
+  async login(
+    @Body() loginUserDto: loginUserDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const user = await this.usersService.login(loginUserDto);
     const { accessToken, refreshToken, refreshTTL } =
       await this.authService.issueTokens(user);
 

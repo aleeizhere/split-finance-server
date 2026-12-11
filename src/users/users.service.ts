@@ -1,9 +1,13 @@
-import { ConflictException, Injectable } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { CreateUserDto } from './dto/create-user.dto';
-import { UpdateUserDto } from './dto/update-user.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
-import { hash } from 'bcryptjs';
+import { compare, hash } from 'bcryptjs';
 import { Prisma } from 'generated/prisma/client';
+import { loginUserDto } from './dto/login-user.dto';
 
 @Injectable()
 export class UsersService {
@@ -32,6 +36,31 @@ export class UsersService {
       }
       throw error;
     }
+  }
+
+  async login(loginUserDto: loginUserDto) {
+    const { email, password } = loginUserDto;
+
+    if (!email || !password) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const user = await this.prismaService.user.findUnique({
+      where: { email },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    const isPasswordValid = await compare(password, user.password);
+    if (!isPasswordValid) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password: _password, ...safeUser } = user;
+    return safeUser;
   }
 
   findAll() {

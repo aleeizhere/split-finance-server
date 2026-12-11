@@ -6,6 +6,8 @@ import { UsersModule } from './users/users.module';
 import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
 import { RedisModule } from './redis/redis.module';
+import { AccountsModule } from './accounts/accounts.module';
+import { CurrencyModule } from './currency/currency.module';
 
 @Module({
   imports: [
@@ -14,6 +16,8 @@ import { RedisModule } from './redis/redis.module';
     PrismaModule,
     UsersModule,
     AuthModule,
+    AccountsModule,
+    CurrencyModule,
   ],
   controllers: [AppController],
   providers: [AppService],
