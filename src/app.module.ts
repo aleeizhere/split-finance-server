@@ -8,6 +8,7 @@ import { AuthModule } from './auth/auth.module';
 import { RedisModule } from './redis/redis.module';
 import { AccountsModule } from './accounts/accounts.module';
 import { CurrencyModule } from './currency/currency.module';
+import { CategoriesModule } from './categories/categories.module';
 
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { CurrencyModule } from './currency/currency.module';
     AuthModule,
     AccountsModule,
     CurrencyModule,
+    CategoriesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

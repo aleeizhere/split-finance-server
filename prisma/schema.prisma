@@ -40,8 +40,12 @@ model Currency {
 }
 
 model Category {
-  id   String @id @default(uuid())
-  name String
+  id       String  @id @default(uuid())
+  name     String
+  // system categories ko code isi key se dhoondta hai (e.g. ACCOUNT_MERGE); user categories mein null
+  key      String? @unique
+  // true = seed se aayi hai, user edit/delete nahi kar sakta
+  isSystem Boolean @default(false)
 
   transactions Transaction[]
 }
