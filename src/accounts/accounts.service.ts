@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
@@ -9,6 +10,7 @@ import { CreateAccountDto } from './dto/create-account.dto';
 import { MergeAccountDto } from './dto/merge-account.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'generated/prisma/client';
+import { SYSTEM_CATEGORY_KEYS } from 'src/categories/system-categories';
 
 @Injectable()
 export class AccountsService {
@@ -93,6 +95,8 @@ export class AccountsService {
         currencyId: true,
         currentBalance: true,
         mergedWith: true,
+        accountName: true,
+        currency: { select: { code: true } },
       },
     });
     const sourceAccount = accounts.find((a) => a.id === source);
@@ -126,26 +130,105 @@ export class AccountsService {
       throw new BadRequestException('Cannot merge into a deactivated account');
     }
 
-    // TODO: dono accounts mein transactions record karni hain
-    // (targetAccount mein receiving, sourceAccount mein merge transaction)
+    const code = sourceAccount.currency.code;
+    const sourceName = sourceAccount.accountName;
+    const targetName = targetAccount.accountName;
 
-    // dono updates ek DB transaction mein, taake beech mein fail ho to balance ghalat na ho
-    const [, mergedAccount] = await this.prismaService.$transaction([
-      this.prismaService.account.update({
-        where: { id: source },
-        data: {
-          active: false,
-          deactivatedAt: new Date(),
-          mergedWith: target, // isi se targetAccount.mergedFrom mein yeh account aa jata hai
-        },
-      }),
-      this.prismaService.account.update({
-        where: { id: target },
-        data: { currentBalance: { increment: sourceAccount.currentBalance } },
-        include: { mergedFrom: { select: { id: true, accountName: true } } },
-      }),
-    ]);
+    // sab kuch ek DB transaction mein: kuch bhi fail ho to na balance badlega,
+    // na account band hoga, na transactions banengi
+    const { mergedAccount, movedAmount } =
+      await this.prismaService.$transaction(async (tx) => {
+        const category = await tx.category.findUnique({
+          where: { key: SYSTEM_CATEGORY_KEYS.ACCOUNT_MERGE },
+          select: { id: true },
+        });
+        if (!category) {
+          // seed nahi chala: yeh server config ka masla hai, client ka nahi
+          this.logger.error(
+            `System category ${SYSTEM_CATEGORY_KEYS.ACCOUNT_MERGE} missing, run prisma db seed`,
+          );
+          throw new InternalServerErrorException(
+            'Account merge is unavailable',
+          );
+        }
 
-    return mergedAccount;
+        // source ko pehle band karo, shart ke saath: agar beech mein kisi aur request
+        // ne isay merge/deactivate kar diya ho to count 0 aayega. Row ab lock hai aur
+        // active=false hai, is liye neeche padha gaya balance ab nahi badal sakta
+        const closed = await tx.account.updateMany({
+          where: { id: source, userId, active: true, mergedWith: null },
+          data: {
+            active: false,
+            deactivatedAt: new Date(),
+            mergedWith: target, // isi se targetAccount.mergedFrom mein yeh account aa jata hai
+          },
+        });
+        if (closed.count === 0) {
+          throw new BadRequestException(
+            'Account is already merged or deactivated',
+          );
+        }
+
+        const { currentBalance: amount } = await tx.account.findUniqueOrThrow({
+          where: { id: source },
+          select: { currentBalance: true },
+        });
+
+        const received = await tx.account.updateMany({
+          where: { id: target, userId, active: true },
+          data: { currentBalance: { increment: amount } },
+        });
+        if (received.count === 0) {
+          throw new BadRequestException(
+            'Cannot merge into a deactivated account',
+          );
+        }
+
+        // zero balance ho to transactions ka koi matlab nahi
+        if (!amount.isZero()) {
+          // paisa source se nikal kar target mein gaya: source ka balance 0
+          await tx.account.update({
+            where: { id: source },
+            data: { currentBalance: 0 },
+          });
+
+          const formatted = `${code} ${amount.toFixed(2)}`;
+
+          await tx.transaction.createMany({
+            data: [
+              {
+                accountId: source,
+                categoryId: category.id,
+                amount,
+                type: 'DEBIT',
+                description: `Account merged into "${targetName}": ${formatted} transferred out`,
+              },
+              {
+                accountId: target,
+                categoryId: category.id,
+                amount,
+                type: 'CREDIT',
+                description: `Merged from "${sourceName}": ${formatted} received`,
+              },
+            ],
+          });
+        }
+
+        const mergedAccount = await tx.account.findUniqueOrThrow({
+          where: { id: target },
+          include: { mergedFrom: { select: { id: true, accountName: true } } },
+        });
+
+        return { mergedAccount, movedAmount: amount };
+      });
+
+    const message = movedAmount.isZero()
+      ? `"${sourceName}" has been merged into "${targetName}" and deactivated. ` +
+        `No balance was transferred. New balance of "${targetName}": ${code} ${mergedAccount.currentBalance.toFixed(2)}.`
+      : `"${sourceName}" has been merged into "${targetName}" and deactivated. ` +
+        `${code} ${movedAmount.toFixed(2)} was transferred to "${targetName}". ` +
+        `New balance of "${targetName}": ${code} ${mergedAccount.currentBalance.toFixed(2)}.`;
+
+    return { message, account: mergedAccount };
   }
 }

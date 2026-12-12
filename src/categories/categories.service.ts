@@ -11,7 +11,7 @@ export class CategoriesService {
     return await this.prismaService.category.findMany({
       // system categories (e.g. ACCOUNT_MERGE) sirf andar use hoti hain, client ko nahi dikhani
       where: { isSystem: false },
-      select: { id: true, name: true, key: true, isSystem: true },
+      select: { id: true, name: true, key: true },
       orderBy: { name: 'asc' },
     });
   }
@@ -22,7 +22,7 @@ export class CategoriesService {
       return await this.prismaService.category.create({
         // client se bani category kabhi system category nahi hoti
         data: { name, key, isSystem: false },
-        select: { id: true, name: true, key: true, isSystem: true },
+        select: { id: true, name: true, key: true },
       });
     } catch (error) {
       if (

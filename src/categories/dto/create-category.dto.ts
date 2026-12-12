@@ -1,14 +1,14 @@
 import { Transform, TransformFnParams } from 'class-transformer';
 import { IsNotEmpty, IsString, Matches, MaxLength } from 'class-validator';
+import {
+  CATEGORY_KEY_MAX_LENGTH,
+  CATEGORY_KEY_MESSAGE,
+  CATEGORY_KEY_REGEX,
+  toCategoryKey,
+} from '../category-key';
 
 const trim = ({ value }: TransformFnParams): unknown =>
   typeof value === 'string' ? value.trim() : (value as unknown);
-
-// "food bills" -> "FOOD_BILLS", taake har key ek hi format mein save ho
-const toKey = ({ value }: TransformFnParams): unknown =>
-  typeof value === 'string'
-    ? value.trim().toUpperCase().replace(/\s+/g, '_')
-    : (value as unknown);
 
 export class CreateCategoryDto {
   @Transform(trim)
@@ -17,13 +17,10 @@ export class CreateCategoryDto {
   @MaxLength(100)
   name!: string;
 
-  @Transform(toKey)
+  @Transform(toCategoryKey)
   @IsNotEmpty()
   @IsString()
-  @MaxLength(50)
-  @Matches(/^[A-Z][A-Z0-9_]*$/, {
-    message:
-      'key must start with a letter and contain only letters, numbers and _',
-  })
+  @MaxLength(CATEGORY_KEY_MAX_LENGTH)
+  @Matches(CATEGORY_KEY_REGEX, { message: CATEGORY_KEY_MESSAGE })
   key!: string;
 }

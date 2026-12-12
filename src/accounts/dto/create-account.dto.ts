@@ -5,10 +5,8 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  Min,
 } from 'class-validator';
-
-const trim = ({ value }: TransformFnParams): unknown =>
-  typeof value === 'string' ? value.trim() : (value as unknown);
 
 const trimLower = ({ value }: TransformFnParams): unknown =>
   typeof value === 'string' ? value.trim().toLowerCase() : (value as unknown);
@@ -21,6 +19,7 @@ export class CreateAccountDto {
   accountName!: string;
 
   @IsNumber({ maxDecimalPlaces: 2, allowNaN: false, allowInfinity: false })
+  @Min(0)
   startingBalance!: number;
 
   @IsUUID()
