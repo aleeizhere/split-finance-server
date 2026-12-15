@@ -1,12 +1,14 @@
-import { Body, Controller, Post } from '@nestjs/common';
+import { Controller, Get } from '@nestjs/common';
 import { CurrencyService } from './currency.service';
-import { CreateCurrencyDto } from './dto/create-currency.dto';
 
+// Currencies sirf seed (prisma/seed.ts) se aati hain; client sirf list padh sakta hai
 @Controller('currency')
 export class CurrencyController {
   constructor(private readonly currencyService: CurrencyService) {}
-  @Post()
-  async create(@Body() createCurrencyDto?: CreateCurrencyDto) {
-    return await this.currencyService.create(createCurrencyDto);
+
+  // "New account" sheet ke currency picker ke liye
+  @Get()
+  async findAll() {
+    return await this.currencyService.findAll();
   }
 }

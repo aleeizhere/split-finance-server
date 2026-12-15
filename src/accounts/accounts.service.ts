@@ -8,14 +8,79 @@ import {
 } from '@nestjs/common';
 import { CreateAccountDto } from './dto/create-account.dto';
 import { MergeAccountDto } from './dto/merge-account.dto';
+import { RenameAccountDto } from './dto/rename-account.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'generated/prisma/client';
 import { SYSTEM_CATEGORY_KEYS } from 'src/categories/system-categories';
+
+// GET /accounts aur rename dono ka response ek jaisa rahe
+const ACCOUNT_LIST_SELECT = {
+  id: true,
+  accountName: true,
+  currentBalance: true,
+  currencyId: true,
+  active: true,
+  mergedWith: true,
+  currency: { select: { id: true, code: true, name: true, symbol: true } },
+} satisfies Prisma.AccountSelect;
 
 @Injectable()
 export class AccountsService {
   private readonly logger = new Logger(AccountsService.name);
   constructor(private readonly prismaService: PrismaService) {}
+  async findAll(userId: string) {
+    return await this.prismaService.account.findMany({
+      where: { userId },
+      select: ACCOUNT_LIST_SELECT,
+      // active (true) pehle, deactivated/merged (false) aakhir mein;
+      // har group ke andar purane accounts pehle
+      orderBy: [{ active: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+    });
+  }
+
+  async rename(
+    userId: string,
+    accountId: string,
+    renameAccountDto: RenameAccountDto,
+  ) {
+    const { accountName } = renameAccountDto;
+
+    const existing = await this.prismaService.account.findUnique({
+      where: { id: accountId },
+      select: { userId: true, active: true, accountName: true },
+    });
+    // account na mile ya doosre user ka ho, dono pe 404
+    if (!existing || existing.userId !== userId) {
+      throw new NotFoundException('Account not found');
+    }
+    if (!existing.active) {
+      throw new BadRequestException('Cannot rename a deactivated account');
+    }
+
+    try {
+      const account = await this.prismaService.account.update({
+        where: { id: accountId },
+        data: { accountName },
+        select: ACCOUNT_LIST_SELECT,
+      });
+      return {
+        message: `Account "${existing.accountName}" renamed to "${account.accountName}".`,
+        account,
+      };
+    } catch (error) {
+      // @@unique([userId, accountName]): isi user ka doosra account is naam se hai
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'You already have an account with this name',
+        );
+      }
+      throw error;
+    }
+  }
+
   async create(userId: string, createAccountDto: CreateAccountDto) {
     try {
       const { accountName, startingBalance, currencyId } = createAccountDto;
@@ -27,7 +92,7 @@ export class AccountsService {
         throw new NotFoundException('Currency not found');
       }
       const currentBalance = startingBalance;
-      const user = await this.prismaService.account.create({
+      const account = await this.prismaService.account.create({
         data: {
           userId,
           accountName,
@@ -35,8 +100,13 @@ export class AccountsService {
           startingBalance,
           currencyId,
         },
+        include: {
+          currency: {
+            select: { id: true, code: true, name: true, symbol: true },
+          },
+        },
       });
-      return user;
+      return account;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
         if (error.code === 'P2002') {

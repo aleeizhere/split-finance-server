@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   Post,
   Req,
@@ -71,6 +72,20 @@ export class AuthController {
 
     res.cookie(REFRESH_COOKIE, refreshToken, refreshCookieOptions(refreshTTL));
     return { accessToken };
+  }
+
+  // page reload ke baad frontend isay call kar ke user ki info leta hai
+  // (refresh sirf token deta hai). @Public nahi: access token zaroori hai
+  @Get('me')
+  async me(@Req() req: Request) {
+    const userId = req.user?.sub;
+    if (!userId) throw new UnauthorizedException();
+
+    const user = await this.usersService.findById(userId);
+    // token valid hai lekin user DB se delete ho chuka hai
+    if (!user) throw new UnauthorizedException('User no longer exists');
+
+    return { user };
   }
 
   @Public()
