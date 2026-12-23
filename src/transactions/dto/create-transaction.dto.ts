@@ -1,5 +1,6 @@
-import { Transform, TransformFnParams } from 'class-transformer';
+import { Transform, TransformFnParams, Type } from 'class-transformer';
 import {
+  IsDate,
   IsEnum,
   IsNotEmpty,
   IsNumber,
@@ -9,6 +10,7 @@ import {
   IsUUID,
   Matches,
   MaxLength,
+  ValidateIf,
 } from 'class-validator';
 import { TransactionType } from 'generated/prisma/enums';
 import {
@@ -37,6 +39,12 @@ export class CreateTransactionDto {
   @IsString()
   @MaxLength(100)
   description?: string;
+
+  // na bheja jaye to abhi ka waqt lagta hai. IsOptional nahi: woh null ko bhi guzar deta hai
+  @ValidateIf((dto: CreateTransactionDto) => dto.time !== undefined)
+  @Type(() => Date)
+  @IsDate()
+  time?: Date;
 
   // key se category dhoondi jati hai; na mile to isi naam se nayi ban jati hai
   @IsNotEmpty()

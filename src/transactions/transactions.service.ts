@@ -68,7 +68,7 @@ export class TransactionsService {
   }
 
   async create(userId: string, createTransactionDto: CreateTransactionDto) {
-    const { accountId, amount, type, description, categoryKey } =
+    const { accountId, amount, type, description, time, categoryKey } =
       createTransactionDto;
 
     const account = await this.findActiveAccount(userId, accountId);
@@ -95,6 +95,7 @@ export class TransactionsService {
           amount,
           type,
           description,
+          time,
           categoryId: category.id,
         },
         select: TRANSACTION_SELECT,
@@ -173,7 +174,7 @@ export class TransactionsService {
     updateTransactionDto: UpdateTransactionDto,
   ) {
     const old = await this.findEditable(userId, id);
-    const { description, categoryKey } = updateTransactionDto;
+    const { description, time, categoryKey } = updateTransactionDto;
     const type = updateTransactionDto.type ?? old.type;
     const amount =
       updateTransactionDto.amount === undefined
@@ -202,6 +203,7 @@ export class TransactionsService {
           type,
           description:
             description === undefined ? undefined : description || null,
+          time,
           categoryId: category?.id,
         },
       });
