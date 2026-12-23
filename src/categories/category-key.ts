@@ -18,3 +18,10 @@ export const categoryNameFromKey = (key: string): string =>
     .filter(Boolean)
     .map((word) => word.charAt(0) + word.slice(1).toLowerCase())
     .join(' ');
+
+// "Health & Beauty" -> "HEALTH_BEAUTY" (voice se aane wale naam mein koi bhi nishan ho sakta hai)
+export const categoryKeyFromName = (name: string): string =>
+  name
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
