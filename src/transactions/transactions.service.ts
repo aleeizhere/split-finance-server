@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
@@ -13,6 +14,22 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateExpensesDto } from './dto/create-expenses.dto';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { ListTransactionsDto } from './dto/list-transactions.dto';
+import { UpdateTransactionDto } from './dto/update-transaction.dto';
+
+// client ko transaction hamesha isi shakal mein jati hai
+const TRANSACTION_SELECT = {
+  id: true,
+  amount: true,
+  type: true,
+  description: true,
+  time: true,
+  // isSystem: client in transactions pe edit/delete nahi dikhata
+  category: { select: { id: true, name: true, key: true, isSystem: true } },
+} satisfies Prisma.TransactionSelect;
+
+// balance pe asar: DEBIT minus, CREDIT plus
+const signed = (type: TransactionType, amount: Prisma.Decimal) =>
+  type === 'DEBIT' ? amount.negated() : amount;
 
 @Injectable()
 export class TransactionsService {
@@ -42,14 +59,7 @@ export class TransactionsService {
         orderBy: [{ time: 'desc' }, { id: 'desc' }],
         skip,
         take: limit,
-        select: {
-          id: true,
-          amount: true,
-          type: true,
-          description: true,
-          time: true,
-          category: { select: { id: true, name: true, key: true } },
-        },
+        select: TRANSACTION_SELECT,
       }),
       this.prismaService.transaction.count({ where }),
     ]);
@@ -87,14 +97,7 @@ export class TransactionsService {
           description,
           categoryId: category.id,
         },
-        select: {
-          id: true,
-          amount: true,
-          type: true,
-          description: true,
-          time: true,
-          category: { select: { id: true, name: true, key: true } },
-        },
+        select: TRANSACTION_SELECT,
       });
 
       return { transaction, currentBalance, categoryName: category.name };
@@ -164,6 +167,136 @@ export class TransactionsService {
     };
   }
 
+  async update(
+    userId: string,
+    id: string,
+    updateTransactionDto: UpdateTransactionDto,
+  ) {
+    const old = await this.findEditable(userId, id);
+    const { description, categoryKey } = updateTransactionDto;
+    const type = updateTransactionDto.type ?? old.type;
+    const amount =
+      updateTransactionDto.amount === undefined
+        ? old.amount
+        : new Prisma.Decimal(updateTransactionDto.amount);
+
+    // purana asar hata kar naya lagao: balance sirf farq se badalta hai
+    const difference = signed(type, amount).minus(signed(old.type, old.amount));
+
+    return await this.prismaService.$transaction(async (tx) => {
+      const category =
+        categoryKey === undefined
+          ? undefined
+          : await this.findOrCreateCategory(
+              tx,
+              categoryKey,
+              categoryNameFromKey(categoryKey),
+            );
+
+      // shart mein purani amount/type: agar beech mein kisi aur request ne isay
+      // badal ya delete kar diya ho to count 0 aayega aur balance kharab nahi hoga
+      const updated = await tx.transaction.updateMany({
+        where: { id, amount: old.amount, type: old.type },
+        data: {
+          amount,
+          type,
+          description:
+            description === undefined ? undefined : description || null,
+          categoryId: category?.id,
+        },
+      });
+      if (updated.count === 0) throw this.changedMeanwhile();
+
+      const currentBalance = await this.applyDifference(
+        tx,
+        old.account,
+        difference,
+      );
+      const transaction = await tx.transaction.findUniqueOrThrow({
+        where: { id },
+        select: TRANSACTION_SELECT,
+      });
+
+      const code = old.account.currency.code;
+      return {
+        message: `Transaction updated. New balance: ${code} ${currentBalance.toFixed(2)}.`,
+        transaction,
+        account: { id: old.account.id, currentBalance },
+      };
+    });
+  }
+
+  async delete(userId: string, id: string) {
+    const old = await this.findEditable(userId, id);
+
+    return await this.prismaService.$transaction(async (tx) => {
+      // update wali hi shart: do saath aane wali delete requests paisa do baar wapas na karein
+      const deleted = await tx.transaction.deleteMany({
+        where: { id, amount: old.amount, type: old.type },
+      });
+      if (deleted.count === 0) throw this.changedMeanwhile();
+
+      const currentBalance = await this.applyDifference(
+        tx,
+        old.account,
+        signed(old.type, old.amount).negated(),
+      );
+
+      const code = old.account.currency.code;
+      return {
+        message: `Transaction deleted. New balance: ${code} ${currentBalance.toFixed(2)}.`,
+        account: { id: old.account.id, currentBalance },
+      };
+    });
+  }
+
+  private changedMeanwhile() {
+    return new ConflictException(
+      'This transaction was just changed or deleted. Refresh and try again',
+    );
+  }
+
+  // user ki apni, active account wali, non-system transaction
+  private async findEditable(userId: string, id: string) {
+    const transaction = await this.prismaService.transaction.findUnique({
+      where: { id },
+      select: {
+        accountId: true,
+        amount: true,
+        type: true,
+        category: { select: { isSystem: true } },
+        account: { select: { userId: true } },
+      },
+    });
+    // transaction na mile ya doosre user ki ho, dono pe 404
+    if (!transaction || transaction.account.userId !== userId) {
+      throw new NotFoundException('Transaction not found');
+    }
+    // merge ki entry badli to doosre account ka hisaab match nahi karega
+    if (transaction.category.isSystem) {
+      throw new BadRequestException(
+        'Account merge entries cannot be edited or deleted',
+      );
+    }
+    const account = await this.findActiveAccount(userId, transaction.accountId);
+    return { amount: transaction.amount, type: transaction.type, account };
+  }
+
+  // difference 0 ho (sirf note ya category badli) to bhi active check chalta hai
+  private async applyDifference(
+    tx: Prisma.TransactionClient,
+    account: { id: string; userId: string; currency: { code: string } },
+    difference: Prisma.Decimal,
+  ) {
+    return await this.changeBalance(
+      tx,
+      account,
+      difference.isNegative() ? 'DEBIT' : 'CREDIT',
+      difference.abs(),
+      'This would take the balance below zero',
+    );
+  }
+
   private async findActiveAccount(userId: string, accountId: string) {
     const account = await this.prismaService.account.findUnique({
       where: { id: accountId },
@@ -182,7 +315,7 @@ export class TransactionsService {
     }
     if (!account.active) {
       throw new BadRequestException(
-        'Cannot add a transaction to a deactivated account',
+        'Cannot change transactions of a deactivated account',
       );
     }
     return account;
@@ -212,6 +345,7 @@ export class TransactionsService {
     account: { id: string; userId: string; currency: { code: string } },
     type: TransactionType,
     amount: Prisma.Decimal,
+    insufficientMessage = 'Insufficient balance',
   ) {
     // balance update aur active check ek hi query mein: agar beech mein account
     // deactivate/merge ho gaya ho to count 0 aayega aur kuch save nahi hoga
@@ -237,12 +371,12 @@ export class TransactionsService {
       // update kyun nahi hua, yeh dekh kar sahi error do
       if (!current.active) {
         throw new BadRequestException(
-          'Cannot add a transaction to a deactivated account',
+          'Cannot change transactions of a deactivated account',
         );
       }
       const code = account.currency.code;
       throw new BadRequestException(
-        `Insufficient balance: available ${code} ` +
+        `${insufficientMessage}: available ${code} ` +
           `${current.currentBalance.toFixed(2)}, requested ${code} ${amount.toFixed(2)}`,
       );
     }
