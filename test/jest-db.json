@@ -1,0 +1,14 @@
+{
+  "moduleFileExtensions": ["js", "json", "ts"],
+  "rootDir": "..",
+  "testEnvironment": "node",
+  "testRegex": "test/.*\\.db-spec\\.ts$",
+  "transform": {
+    "^.+\\.ts$": "ts-jest"
+  },
+  "moduleNameMapper": {
+    "^(src|generated)/(.*)$": "<rootDir>/$1/$2"
+  },
+  "globalSetup": "<rootDir>/test/db-setup.ts",
+  "globalTeardown": "<rootDir>/test/db-teardown.ts"
+}

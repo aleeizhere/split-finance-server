@@ -4,6 +4,7 @@ import {
   ArrayNotEmpty,
   IsArray,
   IsDate,
+  IsEnum,
   IsNotEmpty,
   IsNumber,
   IsPositive,
@@ -14,12 +15,17 @@ import {
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
+import { TransactionType } from 'generated/prisma/enums';
 import { CATEGORY_KEY_MAX_LENGTH } from 'src/categories/category-key';
 
 const trim = ({ value }: TransformFnParams): unknown =>
   typeof value === 'string' ? value.trim() : (value as unknown);
 
+// voice ki ek entry: kharcha (DEBIT) ya aamdani (CREDIT)
 export class ExpenseDto {
+  @IsEnum(TransactionType)
+  type!: TransactionType;
+
   @IsNumber({ maxDecimalPlaces: 2, allowNaN: false, allowInfinity: false })
   @IsPositive()
   amount!: number;

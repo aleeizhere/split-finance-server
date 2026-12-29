@@ -2,22 +2,23 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
-  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { CreateAccountDto } from './dto/create-account.dto';
+import { ListAccountsDto } from './dto/list-accounts.dto';
 import { MergeAccountDto } from './dto/merge-account.dto';
 import { RenameAccountDto } from './dto/rename-account.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'generated/prisma/client';
+import { TransactionType } from 'generated/prisma/enums';
+import { lockActiveAccount } from './lock-active-account';
 import { SYSTEM_CATEGORY_KEYS } from 'src/categories/system-categories';
 
-// GET /accounts aur rename dono ka response ek jaisa rahe
+// har account response ki ek hi shakal
 const ACCOUNT_LIST_SELECT = {
   id: true,
   accountName: true,
-  currentBalance: true,
   currencyId: true,
   active: true,
   mergedWith: true,
@@ -28,14 +29,43 @@ const ACCOUNT_LIST_SELECT = {
 export class AccountsService {
   private readonly logger = new Logger(AccountsService.name);
   constructor(private readonly prismaService: PrismaService) {}
-  async findAll(userId: string) {
-    return await this.prismaService.account.findMany({
-      where: { userId },
-      select: ACCOUNT_LIST_SELECT,
-      // active (true) pehle, deactivated/merged (false) aakhir mein;
-      // har group ke andar purane accounts pehle
-      orderBy: [{ active: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
-    });
+  // har account ke saath from..to ke darmiyan ka kharcha aur aamdani
+  async findAll(userId: string, { from, to }: ListAccountsDto) {
+    const [accounts, sums] = await Promise.all([
+      this.prismaService.account.findMany({
+        where: { userId },
+        select: ACCOUNT_LIST_SELECT,
+        // active (true) pehle, deactivated/merged (false) aakhir mein;
+        // har group ke andar purane accounts pehle
+        orderBy: [{ active: 'desc' }, { createdAt: 'asc' }, { id: 'asc' }],
+      }),
+      this.prismaService.transaction.groupBy({
+        by: ['accountId', 'type'],
+        where: {
+          account: { userId },
+          time: { gte: from, lt: to },
+          // purani merge entries asal kharcha ya aamdani nahi hain. key null wali
+          // categories alag se likhi hain, warna SQL unhein bhi nikal deta hai
+          category: {
+            OR: [
+              { key: null },
+              { key: { not: SYSTEM_CATEGORY_KEYS.ACCOUNT_MERGE } },
+            ],
+          },
+        },
+        _sum: { amount: true },
+      }),
+    ]);
+
+    const sumOf = (accountId: string, type: TransactionType) =>
+      sums.find((s) => s.accountId === accountId && s.type === type)?._sum
+        .amount ?? new Prisma.Decimal(0);
+
+    return accounts.map((account) => ({
+      ...account,
+      spent: sumOf(account.id, 'DEBIT'),
+      received: sumOf(account.id, 'CREDIT'),
+    }));
   }
 
   async rename(
@@ -83,7 +113,7 @@ export class AccountsService {
 
   async create(userId: string, createAccountDto: CreateAccountDto) {
     try {
-      const { accountName, startingBalance, currencyId } = createAccountDto;
+      const { accountName, currencyId } = createAccountDto;
       const currency = await this.prismaService.currency.findUnique({
         where: { id: currencyId },
         select: { id: true },
@@ -91,20 +121,9 @@ export class AccountsService {
       if (!currency) {
         throw new NotFoundException('Currency not found');
       }
-      const currentBalance = startingBalance;
       const account = await this.prismaService.account.create({
-        data: {
-          userId,
-          accountName,
-          currentBalance,
-          startingBalance,
-          currencyId,
-        },
-        include: {
-          currency: {
-            select: { id: true, code: true, name: true, symbol: true },
-          },
-        },
+        data: { userId, accountName, currencyId },
+        select: ACCOUNT_LIST_SELECT,
       });
       return account;
     } catch (error) {
@@ -127,7 +146,7 @@ export class AccountsService {
   async deactivate(userId: string, accountId: string) {
     const account = await this.prismaService.account.findUnique({
       where: { id: accountId },
-      select: { userId: true, active: true, currentBalance: true },
+      select: { userId: true, active: true },
     });
 
     // not found aur doosre user ka account — dono pe 404, taake kisi aur ke account ka pata na chale
@@ -137,15 +156,10 @@ export class AccountsService {
     if (!account.active) {
       throw new BadRequestException('Account is already deactivated');
     }
-    if (!account.currentBalance.isZero()) {
-      throw new BadRequestException(
-        'Account balance must be 0 before it can be deleted',
-      );
-    }
-
     return await this.prismaService.account.update({
       where: { id: accountId },
       data: { active: false, deactivatedAt: new Date() },
+      select: ACCOUNT_LIST_SELECT,
     });
   }
 
@@ -163,10 +177,8 @@ export class AccountsService {
         userId: true,
         active: true,
         currencyId: true,
-        currentBalance: true,
         mergedWith: true,
         accountName: true,
-        currency: { select: { code: true } },
       },
     });
     const sourceAccount = accounts.find((a) => a.id === source);
@@ -200,31 +212,16 @@ export class AccountsService {
       throw new BadRequestException('Cannot merge into a deactivated account');
     }
 
-    const code = sourceAccount.currency.code;
     const sourceName = sourceAccount.accountName;
     const targetName = targetAccount.accountName;
 
-    // sab kuch ek DB transaction mein: kuch bhi fail ho to na balance badlega,
-    // na account band hoga, na transactions banengi
-    const { mergedAccount, movedAmount } =
-      await this.prismaService.$transaction(async (tx) => {
-        const category = await tx.category.findUnique({
-          where: { key: SYSTEM_CATEGORY_KEYS.ACCOUNT_MERGE },
-          select: { id: true },
-        });
-        if (!category) {
-          // seed nahi chala: yeh server config ka masla hai, client ka nahi
-          this.logger.error(
-            `System category ${SYSTEM_CATEGORY_KEYS.ACCOUNT_MERGE} missing, run prisma db seed`,
-          );
-          throw new InternalServerErrorException(
-            'Account merge is unavailable',
-          );
-        }
-
+    // sab kuch ek DB transaction mein: kuch bhi fail ho to na account band hoga,
+    // na transactions apni jagah se hilengi
+    const { account, moved } = await this.prismaService.$transaction(
+      async (tx) => {
         // source ko pehle band karo, shart ke saath: agar beech mein kisi aur request
-        // ne isay merge/deactivate kar diya ho to count 0 aayega. Row ab lock hai aur
-        // active=false hai, is liye neeche padha gaya balance ab nahi badal sakta
+        // ne isay merge/deactivate kar diya ho to count 0 aayega. Row ab lock hai, is
+        // liye koi nayi transaction neeche wale move se bach kar source mein nahi ja sakti
         const closed = await tx.account.updateMany({
           where: { id: source, userId, active: true, mergedWith: null },
           data: {
@@ -239,66 +236,33 @@ export class AccountsService {
           );
         }
 
-        const { currentBalance: amount } = await tx.account.findUniqueOrThrow({
-          where: { id: source },
-          select: { currentBalance: true },
-        });
-
-        const received = await tx.account.updateMany({
-          where: { id: target, userId, active: true },
-          data: { currentBalance: { increment: amount } },
-        });
-        if (received.count === 0) {
+        if (!(await lockActiveAccount(tx, target))) {
           throw new BadRequestException(
             'Cannot merge into a deactivated account',
           );
         }
 
-        // zero balance ho to transactions ka koi matlab nahi
-        if (!amount.isZero()) {
-          // paisa source se nikal kar target mein gaya: source ka balance 0
-          await tx.account.update({
-            where: { id: source },
-            data: { currentBalance: 0 },
-          });
-
-          const formatted = `${code} ${amount.toFixed(2)}`;
-
-          await tx.transaction.createMany({
-            data: [
-              {
-                accountId: source,
-                categoryId: category.id,
-                amount,
-                type: 'DEBIT',
-                description: `Account merged into "${targetName}": ${formatted} transferred out`,
-              },
-              {
-                accountId: target,
-                categoryId: category.id,
-                amount,
-                type: 'CREDIT',
-                description: `Merged from "${sourceName}": ${formatted} received`,
-              },
-            ],
-          });
-        }
-
-        const mergedAccount = await tx.account.findUniqueOrThrow({
-          where: { id: target },
-          include: { mergedFrom: { select: { id: true, accountName: true } } },
+        const moved = await tx.transaction.updateMany({
+          where: { accountId: source },
+          data: { accountId: target },
         });
 
-        return { mergedAccount, movedAmount: amount };
-      });
+        const account = await tx.account.findUniqueOrThrow({
+          where: { id: target },
+          select: {
+            ...ACCOUNT_LIST_SELECT,
+            mergedFrom: { select: { id: true, accountName: true } },
+          },
+        });
 
-    const message = movedAmount.isZero()
-      ? `"${sourceName}" has been merged into "${targetName}" and deactivated. ` +
-        `No balance was transferred. New balance of "${targetName}": ${code} ${mergedAccount.currentBalance.toFixed(2)}.`
-      : `"${sourceName}" has been merged into "${targetName}" and deactivated. ` +
-        `${code} ${movedAmount.toFixed(2)} was transferred to "${targetName}". ` +
-        `New balance of "${targetName}": ${code} ${mergedAccount.currentBalance.toFixed(2)}.`;
+        return { account, moved: moved.count };
+      },
+    );
 
-    return { message, account: mergedAccount };
+    const message =
+      `"${sourceName}" has been merged into "${targetName}" and deactivated. ` +
+      `${moved} transaction(s) moved.`;
+
+    return { message, account };
   }
 }

@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { AccountsService } from './accounts.service';
 import { CreateAccountDto } from './dto/create-account.dto';
+import { ListAccountsDto } from './dto/list-accounts.dto';
 import { MergeAccountDto } from './dto/merge-account.dto';
 import { RenameAccountDto } from './dto/rename-account.dto';
 import { Request } from 'express';
@@ -21,12 +22,15 @@ export class AccountsController {
   constructor(private readonly accountsService: AccountsService) {}
 
   @Get()
-  async findAll(@Req() req: Request) {
+  async findAll(
+    @Query() listAccountsDto: ListAccountsDto,
+    @Req() req: Request,
+  ) {
     const userId = req.user!.sub;
     if (!userId) {
       throw new Error('User ID not found in request');
     }
-    return await this.accountsService.findAll(userId);
+    return await this.accountsService.findAll(userId, listAccountsDto);
   }
 
   @Post()

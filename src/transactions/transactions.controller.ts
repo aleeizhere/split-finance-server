@@ -45,7 +45,7 @@ export class TransactionsController {
     return await this.transactionsService.create(userId, createTransactionDto);
   }
 
-  // voice capture ke review kiye hue saare kharche ek saath
+  // voice capture ke review kiye hue saare kharche aur aamdani ek saath
   @Post('expenses')
   async createExpenses(
     @Body() createExpensesDto: CreateExpensesDto,

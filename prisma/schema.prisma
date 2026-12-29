@@ -53,8 +53,9 @@ model Category {
 model Account {
   id              String    @id @default(uuid())
   accountName     String
-  startingBalance Decimal   @db.Decimal(18, 2)
-  currentBalance  Decimal   @db.Decimal(18, 2)
+  // ab istemal nahi hote: app balance ka hisaab nahi rakhti. Purana data mehfooz rakhne ke liye hain
+  startingBalance Decimal   @default(0) @db.Decimal(18, 2)
+  currentBalance  Decimal   @default(0) @db.Decimal(18, 2)
   active          Boolean   @default(true)
   deactivatedAt   DateTime?
   mergedWith      String?

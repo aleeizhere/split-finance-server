@@ -25,7 +25,7 @@ type Session = {
   /** how many of them the current expenses cover */
   covered: number;
   expenses: VoiceExpense[];
-  /** sentences in a row that had nothing to do with spending */
+  /** sentences in a row that had nothing to do with money spent or received */
   irrelevant: number;
   /** the extractions, one after another */
   work: Promise<void>;

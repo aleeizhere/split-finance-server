@@ -9,7 +9,9 @@ describe('CurrencyController', () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [CurrencyController],
       providers: [CurrencyService],
-    }).compile();
+    })
+      .useMocker(() => ({}))
+      .compile();
 
     controller = module.get<CurrencyController>(CurrencyController);
   });

@@ -7,7 +7,9 @@ describe('CurrencyService', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [CurrencyService],
-    }).compile();
+    })
+      .useMocker(() => ({}))
+      .compile();
 
     service = module.get<CurrencyService>(CurrencyService);
   });

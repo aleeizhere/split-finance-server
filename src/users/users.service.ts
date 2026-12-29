@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   UnauthorizedException,
@@ -9,12 +10,15 @@ import { compare, hash } from 'bcryptjs';
 import { Prisma } from 'generated/prisma/client';
 import { loginUserDto } from './dto/login-user.dto';
 
+// signup pe banne wale account ka naam; user baad mein badal sakta hai
+const FIRST_ACCOUNT_NAME = 'main';
+
 @Injectable()
 export class UsersService {
   constructor(private readonly prismaService: PrismaService) {}
 
   async create(createUserDto: CreateUserDto) {
-    const { email, name, password } = createUserDto;
+    const { email, name, password, currencyId } = createUserDto;
     const passwordHash = await hash(password, 10);
 
     try {
@@ -23,6 +27,8 @@ export class UsersService {
           email,
           name,
           password: passwordHash,
+          // user aur us ka pehla account ek saath: ya dono banein, ya koi bhi nahi
+          accounts: { create: { accountName: FIRST_ACCOUNT_NAME, currencyId } },
         },
         omit: { password: true },
       });
@@ -33,6 +39,12 @@ export class UsersService {
         error.code === 'P2002'
       ) {
         throw new ConflictException('Email already in use');
+      }
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2003'
+      ) {
+        throw new BadRequestException('Currency not found');
       }
       throw error;
     }

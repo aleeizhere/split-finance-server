@@ -5,11 +5,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from 'generated/prisma/client';
-import { TransactionType } from 'generated/prisma/enums';
+import type { TransactionType } from 'generated/prisma/enums';
 import {
   categoryKeyFromName,
   categoryNameFromKey,
 } from 'src/categories/category-key';
+import { lockActiveAccount } from 'src/accounts/lock-active-account';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateExpensesDto } from './dto/create-expenses.dto';
 import { CreateTransactionDto } from './dto/create-transaction.dto';
@@ -26,10 +27,6 @@ const TRANSACTION_SELECT = {
   // isSystem: client in transactions pe edit/delete nahi dikhata
   category: { select: { id: true, name: true, key: true, isSystem: true } },
 } satisfies Prisma.TransactionSelect;
-
-// balance pe asar: DEBIT minus, CREDIT plus
-const signed = (type: TransactionType, amount: Prisma.Decimal) =>
-  type === 'DEBIT' ? amount.negated() : amount;
 
 @Injectable()
 export class TransactionsService {
@@ -74,19 +71,14 @@ export class TransactionsService {
     const account = await this.findActiveAccount(userId, accountId);
 
     const result = await this.prismaService.$transaction(async (tx) => {
+      await this.lockAccount(tx, accountId);
+
       // key se category dhoondo, na mile to nayi banao. Yeh bhi isi DB transaction
       // ka hissa hai: aage kuch fail hua to nayi category bhi rollback ho jayegi
       const category = await this.findOrCreateCategory(
         tx,
         categoryKey,
         categoryNameFromKey(categoryKey),
-      );
-
-      const currentBalance = await this.changeBalance(
-        tx,
-        account,
-        type,
-        new Prisma.Decimal(amount),
       );
 
       const transaction = await tx.transaction.create({
@@ -101,29 +93,30 @@ export class TransactionsService {
         select: TRANSACTION_SELECT,
       });
 
-      return { transaction, currentBalance, categoryName: category.name };
+      return { transaction, categoryName: category.name };
     });
 
     const code = account.currency.code;
     const action = type === 'DEBIT' ? 'debited from' : 'credited to';
     const message =
       `${code} ${result.transaction.amount.toFixed(2)} ${action} "${account.accountName}" ` +
-      `under "${result.categoryName}". New balance: ${code} ${result.currentBalance.toFixed(2)}.`;
+      `under "${result.categoryName}".`;
 
     return {
       message,
       transaction: result.transaction,
-      account: { id: accountId, currentBalance: result.currentBalance },
+      account: { id: accountId },
     };
   }
 
-  // voice ke review kiye hue kharche: ya sab save hon, ya koi bhi nahi
+  // voice ke review kiye hue kharche aur aamdani: ya sab save hon, ya koi bhi nahi
   async createExpenses(userId: string, createExpensesDto: CreateExpensesDto) {
     const { accountId, expenses } = createExpensesDto;
     const account = await this.findActiveAccount(userId, accountId);
-    const total = Prisma.Decimal.sum(...expenses.map((e) => e.amount));
 
-    const currentBalance = await this.prismaService.$transaction(async (tx) => {
+    await this.prismaService.$transaction(async (tx) => {
+      await this.lockAccount(tx, accountId);
+
       const ids = expenses.flatMap((e) => e.categoryId ?? []);
       const known = await tx.category.count({
         where: { id: { in: ids }, isSystem: false },
@@ -134,7 +127,13 @@ export class TransactionsService {
 
       const data: Prisma.TransactionCreateManyInput[] = [];
       for (const expense of expenses) {
-        const { amount, description, time, newCategoryName = '' } = expense;
+        const {
+          type,
+          amount,
+          description,
+          time,
+          newCategoryName = '',
+        } = expense;
         const categoryId =
           expense.categoryId ??
           (
@@ -147,24 +146,27 @@ export class TransactionsService {
         data.push({
           accountId,
           amount,
-          type: 'DEBIT',
+          type,
           description,
           time,
           categoryId,
         });
       }
 
-      const balance = await this.changeBalance(tx, account, 'DEBIT', total);
       await tx.transaction.createMany({ data });
-      return balance;
     });
 
+    const total = (type: TransactionType) =>
+      expenses
+        .filter((e) => e.type === type)
+        .reduce((sum, e) => sum.plus(e.amount), new Prisma.Decimal(0))
+        .toFixed(2);
     const code = account.currency.code;
     return {
       message:
-        `${expenses.length} expense(s) saved, ${code} ${total.toFixed(2)} debited from ` +
-        `"${account.accountName}". New balance: ${code} ${currentBalance.toFixed(2)}.`,
-      account: { id: accountId, currentBalance },
+        `${expenses.length} transaction(s) saved in "${account.accountName}": ` +
+        `${code} ${total('DEBIT')} debited, ${code} ${total('CREDIT')} credited.`,
+      account: { id: accountId },
     };
   }
 
@@ -173,16 +175,9 @@ export class TransactionsService {
     id: string,
     updateTransactionDto: UpdateTransactionDto,
   ) {
-    const old = await this.findEditable(userId, id);
-    const { description, time, categoryKey } = updateTransactionDto;
-    const type = updateTransactionDto.type ?? old.type;
-    const amount =
-      updateTransactionDto.amount === undefined
-        ? old.amount
-        : new Prisma.Decimal(updateTransactionDto.amount);
-
-    // purana asar hata kar naya lagao: balance sirf farq se badalta hai
-    const difference = signed(type, amount).minus(signed(old.type, old.amount));
+    const { accountId } = await this.findEditable(userId, id);
+    const { amount, type, description, time, categoryKey } =
+      updateTransactionDto;
 
     return await this.prismaService.$transaction(async (tx) => {
       const category =
@@ -194,10 +189,9 @@ export class TransactionsService {
               categoryNameFromKey(categoryKey),
             );
 
-      // shart mein purani amount/type: agar beech mein kisi aur request ne isay
-      // badal ya delete kar diya ho to count 0 aayega aur balance kharab nahi hoga
+      // beech mein delete ho chuki ho to count 0 aayega
       const updated = await tx.transaction.updateMany({
-        where: { id, amount: old.amount, type: old.type },
+        where: { id },
         data: {
           amount,
           type,
@@ -207,54 +201,36 @@ export class TransactionsService {
           categoryId: category?.id,
         },
       });
-      if (updated.count === 0) throw this.changedMeanwhile();
+      if (updated.count === 0) throw this.alreadyDeleted();
 
-      const currentBalance = await this.applyDifference(
-        tx,
-        old.account,
-        difference,
-      );
       const transaction = await tx.transaction.findUniqueOrThrow({
         where: { id },
         select: TRANSACTION_SELECT,
       });
 
-      const code = old.account.currency.code;
       return {
-        message: `Transaction updated. New balance: ${code} ${currentBalance.toFixed(2)}.`,
+        message: 'Transaction updated.',
         transaction,
-        account: { id: old.account.id, currentBalance },
+        account: { id: accountId },
       };
     });
   }
 
   async delete(userId: string, id: string) {
-    const old = await this.findEditable(userId, id);
+    const { accountId } = await this.findEditable(userId, id);
 
-    return await this.prismaService.$transaction(async (tx) => {
-      // update wali hi shart: do saath aane wali delete requests paisa do baar wapas na karein
-      const deleted = await tx.transaction.deleteMany({
-        where: { id, amount: old.amount, type: old.type },
-      });
-      if (deleted.count === 0) throw this.changedMeanwhile();
-
-      const currentBalance = await this.applyDifference(
-        tx,
-        old.account,
-        signed(old.type, old.amount).negated(),
-      );
-
-      const code = old.account.currency.code;
-      return {
-        message: `Transaction deleted. New balance: ${code} ${currentBalance.toFixed(2)}.`,
-        account: { id: old.account.id, currentBalance },
-      };
+    // do delete requests ek saath aayein to doosri ko count 0 milega
+    const deleted = await this.prismaService.transaction.deleteMany({
+      where: { id },
     });
+    if (deleted.count === 0) throw this.alreadyDeleted();
+
+    return { message: 'Transaction deleted.', account: { id: accountId } };
   }
 
-  private changedMeanwhile() {
+  private alreadyDeleted() {
     return new ConflictException(
-      'This transaction was just changed or deleted. Refresh and try again',
+      'This transaction was just deleted. Refresh and try again',
     );
   }
 
@@ -264,8 +240,6 @@ export class TransactionsService {
       where: { id },
       select: {
         accountId: true,
-        amount: true,
-        type: true,
         category: { select: { isSystem: true } },
         account: { select: { userId: true } },
       },
@@ -274,29 +248,14 @@ export class TransactionsService {
     if (!transaction || transaction.account.userId !== userId) {
       throw new NotFoundException('Transaction not found');
     }
-    // merge ki entry badli to doosre account ka hisaab match nahi karega
+    // merge ki purani entries server ne khud likhi thin
     if (transaction.category.isSystem) {
       throw new BadRequestException(
         'Account merge entries cannot be edited or deleted',
       );
     }
-    const account = await this.findActiveAccount(userId, transaction.accountId);
-    return { amount: transaction.amount, type: transaction.type, account };
-  }
-
-  // difference 0 ho (sirf note ya category badli) to bhi active check chalta hai
-  private async applyDifference(
-    tx: Prisma.TransactionClient,
-    account: { id: string; userId: string; currency: { code: string } },
-    difference: Prisma.Decimal,
-  ) {
-    return await this.changeBalance(
-      tx,
-      account,
-      difference.isNegative() ? 'DEBIT' : 'CREDIT',
-      difference.abs(),
-      'This would take the balance below zero',
-    );
+    await this.findActiveAccount(userId, transaction.accountId);
+    return { accountId: transaction.accountId };
   }
 
   private async findActiveAccount(userId: string, accountId: string) {
@@ -316,11 +275,22 @@ export class TransactionsService {
       throw new NotFoundException('Account not found');
     }
     if (!account.active) {
-      throw new BadRequestException(
-        'Cannot change transactions of a deactivated account',
-      );
+      throw this.accountDeactivated();
     }
     return account;
+  }
+
+  // findActiveAccount ke baad account merge/deactivate ho gaya ho to yahan pata chalta hai
+  private async lockAccount(tx: Prisma.TransactionClient, accountId: string) {
+    if (!(await lockActiveAccount(tx, accountId))) {
+      throw this.accountDeactivated();
+    }
+  }
+
+  private accountDeactivated() {
+    return new BadRequestException(
+      'Cannot change transactions of a deactivated account',
+    );
   }
 
   private async findOrCreateCategory(
@@ -339,49 +309,5 @@ export class TransactionsService {
       throw new BadRequestException(`"${key}" is a reserved category key`);
     }
     return category;
-  }
-
-  // balance badal kar naya balance wapas deta hai
-  private async changeBalance(
-    tx: Prisma.TransactionClient,
-    account: { id: string; userId: string; currency: { code: string } },
-    type: TransactionType,
-    amount: Prisma.Decimal,
-    insufficientMessage = 'Insufficient balance',
-  ) {
-    // balance update aur active check ek hi query mein: agar beech mein account
-    // deactivate/merge ho gaya ho to count 0 aayega aur kuch save nahi hoga
-    // DEBIT pe balance >= amount bhi isi query mein check hota hai, taake do
-    // saath aane wali requests mil kar balance negative na kar sakein
-    const updated = await tx.account.updateMany({
-      where: {
-        id: account.id,
-        userId: account.userId,
-        active: true,
-        ...(type === 'DEBIT' && { currentBalance: { gte: amount } }),
-      },
-      data: {
-        currentBalance:
-          type === 'DEBIT' ? { decrement: amount } : { increment: amount },
-      },
-    });
-    const current = await tx.account.findUniqueOrThrow({
-      where: { id: account.id },
-      select: { active: true, currentBalance: true },
-    });
-    if (updated.count === 0) {
-      // update kyun nahi hua, yeh dekh kar sahi error do
-      if (!current.active) {
-        throw new BadRequestException(
-          'Cannot change transactions of a deactivated account',
-        );
-      }
-      const code = account.currency.code;
-      throw new BadRequestException(
-        `${insufficientMessage}: available ${code} ` +
-          `${current.currentBalance.toFixed(2)}, requested ${code} ${amount.toFixed(2)}`,
-      );
-    }
-    return current.currentBalance;
   }
 }
